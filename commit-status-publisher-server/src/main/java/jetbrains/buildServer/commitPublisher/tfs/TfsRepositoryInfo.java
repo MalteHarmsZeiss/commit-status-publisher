@@ -55,6 +55,16 @@ public class TfsRepositoryInfo {
     myRepository = repository;
     myProject = project;
   }
+  
+  /*
+   * I leave the original constructor as is, because there might be operations, which are meant for Gitea.
+   * TODO: Fill constructor variables with values from the UI (Server URL)
+   */
+  TfsRepositoryInfo() {
+    myServer = "https://dev.azure.com/ZEISSgroup-IQR";
+    myRepository = "gomsoftware";
+    myProject = "ZEISS%20INSPECT%20Prototype";
+  }
 
   @Override
   public boolean equals(Object o) {

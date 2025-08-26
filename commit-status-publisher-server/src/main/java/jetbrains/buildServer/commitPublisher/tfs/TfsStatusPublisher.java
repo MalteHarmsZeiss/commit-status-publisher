@@ -32,6 +32,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import jetbrains.buildServer.commitPublisher.*;
+import jetbrains.buildServer.commitPublisher.tfs.TfsStatusPublisher.Commit;
+import jetbrains.buildServer.commitPublisher.tfs.TfsStatusPublisher.Iteration;
+import jetbrains.buildServer.commitPublisher.tfs.TfsStatusPublisher.IterationsList;
 import jetbrains.buildServer.messages.Status;
 import jetbrains.buildServer.serverSide.*;
 import jetbrains.buildServer.serverSide.impl.LogUtil;
@@ -62,6 +65,8 @@ class TfsStatusPublisher extends HttpBasedCommitStatusPublisher<TfsStatusPublish
                                           .setDateFormat("yyyy-MM-dd'T'HH:mm:ssZ")
                                           .create();
 
+  private static final String PULL_REQUEST_API_LINK = "{0}/{1}/_apis/git/repositories/{2}/pullrequests?searchCriteria.sourceRefName=refs%2Fheads%2F{3}&status=active";
+                                          
   // Captures pull request identifier. Example: refs/pull/1/merge
   private static final Pattern TFS_GIT_PULL_REQUEST_PATTERN = Pattern.compile("^refs\\/pull\\/(\\d+)/merge");
 
@@ -174,7 +179,7 @@ class TfsStatusPublisher extends HttpBasedCommitStatusPublisher<TfsStatusPublish
   }
 
   private Collection<CommitStatus> loadStatuses(@NotNull BuildRevision revision, @NotNull String targetBuildName) throws PublisherException {
-    final TfsRepositoryInfo info = getServerAndProject(revision.getRoot(), myParams);
+    final TfsRepositoryInfo info = new TfsRepositoryInfo();
     final String baseUrl = MessageFormat.format(COMMIT_STATUS_URL_FORMAT, info.getServer(), info.getProject(), info.getRepository(), revision.getRevision());
     final ResponseEntityProcessor<CommitStatuses> processor = new ResponseEntityProcessor<>(CommitStatuses.class);
     final int top = 25;
@@ -245,7 +250,9 @@ class TfsStatusPublisher extends HttpBasedCommitStatusPublisher<TfsStatusPublish
       throw new PublisherException("Status publisher supports only Git VCS roots");
     }
 
-    final TfsRepositoryInfo info = getServerAndProject(root, params);
+    // final TfsRepositoryInfo info = getServerAndProject(root, params);
+    final TfsRepositoryInfo info = new TfsRepositoryInfo();
+    
     try {
       final String url = MessageFormat.format(COMMIT_STATUS_URL_FORMAT,
         info.getServer(), info.getProject(), info.getRepository(), commitId);
@@ -518,6 +525,47 @@ class TfsStatusPublisher extends HttpBasedCommitStatusPublisher<TfsStatusPublish
     );
     return true;
   }
+  
+  /*
+   * Added function to get the pull request ID from a branch name.
+   * Note, that there should only exist one pull request per branch. If not, this would not work!
+   */
+  private String getPullRequestIdFromBranch(String branch, @NotNull BuildRevision revision, KeyStore trustStore) throws PublisherException {
+    final VcsRoot giteaRoot = revision.getRoot();         // Root is needed to extract credentials, ADO token is specified here
+    TfsRepositoryInfo info = new TfsRepositoryInfo();
+    
+    // TODO: Maybe there is a function which does the replacement
+    String pullRequestUrl = MessageFormat.format(PULL_REQUEST_API_LINK, info.getServer(), info.getProject(), info.getRepository(), branch.replace("/", "%2F"));   
+    
+    final String[] pullRequestIdHolder = {""};
+    
+    try {
+      HttpHelper.get(pullRequestUrl, getCredentials(giteaRoot, myParams),
+                     Collections.singletonMap("Accept", "application/json"), BaseCommitStatusPublisher.DEFAULT_CONNECTION_TIMEOUT,
+                     trustStore, new DefaultHttpResponseProcessor() {
+          @Override
+          public void processResponse(HttpHelper.HttpResponse response) throws HttpPublisherException, IOException {
+            super.processResponse(response);
+  
+            PullRequestIdRequest pullRequestResponse = processGetResponse(response, PullRequestIdRequest.class);
+            if (pullRequestResponse.count < 1) {
+              throw new HttpPublisherException("No Pull Request for branch " + branch + " found!");
+            } else if (pullRequestResponse.count > 1) {
+              throw new HttpPublisherException("More than one Pull Request for branch " + branch + " found!");
+            }
+            
+            int pullRequestIdValue = pullRequestResponse.value.get(0).pullRequestId;
+            pullRequestIdHolder[0] = Integer.toString(pullRequestIdValue);
+            
+            LOG.debug("Got pull request ID " + pullRequestIdHolder[0] + " from branch " + branch);
+          }
+        });
+    } catch (IOException e) {
+      LOG.warn("Could not get pull request ID from branch " + branch, e);
+    }
+    
+    return pullRequestIdHolder[0];
+  }
 
   @NotNull
   private String publishPullRequestStatus(@NotNull TfsRepositoryInfo info,
@@ -538,15 +586,16 @@ class TfsStatusPublisher extends HttpBasedCommitStatusPublisher<TfsStatusPublish
       return commitId;
     }
 
-    final Matcher matcher = TFS_GIT_PULL_REQUEST_PATTERN.matcher(branch);
-    if (!matcher.find()) {
-      LOG.debug(String.format("Branch %s for commit %s does not contain info about pull request, status would not be published", branch, commitId));
-      return commitId;
-    }
-
-    final String pullRequestId = matcher.group(1);
-
+    // Gitea does not contain the "pull request branch", which the Regex [TFS_GIT_PULL_REQUEST_PATTERN] would identify.
+    // Instead we have to request the Azure DevOps API to get the [pullRequestId].
     final KeyStore trustStore = getSettings().trustStore();
+    final String pullRequestId = getPullRequestIdFromBranch(branch, revision, trustStore);
+
+    // TODO: Commits are requested via API. Becuase there does not exist any Code for Gitea, we need to
+    //  request the ADO API. I think, this should be okay, but is not very nice, when we have the Cache available.
+    //  In this case we just ignore the info parameter from the method header and use the ADO info.
+    final TfsRepositoryInfo adoInfo = new TfsRepositoryInfo();
+    LOG.debug("Now beginning communication with ADO in publishPullRequestStatus function");
 
     // Since it's a merge request we need to get parent commit for it
     final Set<String> commits = getParentCommits(info, commitId, myParams, trustStore, revision.getRoot());
@@ -576,7 +625,9 @@ class TfsStatusPublisher extends HttpBasedCommitStatusPublisher<TfsStatusPublish
   }
 
   private void updateBuildStatus(@NotNull SBuild build, @NotNull BuildRevision revision, boolean isStarting) throws PublisherException {
-    final TfsRepositoryInfo info = getReposioryInfo(revision);
+    final TfsRepositoryInfo info = new TfsRepositoryInfo();
+    LOG.debug("Now beginning communication with ADO though updateBuildStatus function!");
+ 
     if (info == null) {
       return;
     }
@@ -740,5 +791,14 @@ class TfsStatusPublisher extends HttpBasedCommitStatusPublisher<TfsStatusPublish
 
   static class IterationCommit {
     String commitId;
+  }
+  
+  private static class PullRequestIdRequest {
+    private List<PullRequest> value;
+    private int count;
+  }
+  
+  static class PullRequest {
+    int pullRequestId;
   }
 }

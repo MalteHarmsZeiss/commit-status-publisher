@@ -52,7 +52,7 @@ public class CommitStatusPublisherFeature extends BuildFeature {
   @NotNull
   @Override
   public String getDisplayName() {
-    return "Commit status publisher";
+    return "IQS Commit status publisher";
   }
 
   @Nullable
